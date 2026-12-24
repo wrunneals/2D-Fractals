@@ -2,20 +2,22 @@ package main
 
 import(
 	"fmt"
-	"image/png"
+	"image/jpeg"
 	"os"
 	"utils/renderer"
 )
 
 func main(){
-	frames := 1
-	scale := 0.000375
-	center := -0.749348806 + 0.038702074i
+	var opt jpeg.Options
+	frames := 1000
+	scale := 2.0
+	center := -0.7746806106269039 + -0.1374168856037867i
 	for i := 0; i < frames; i++{
 		imgOut := renderer.RenderImage(scale, center)
-		f, _ := os.Create(fmt.Sprintf("../output%d.png", i))
-		png.Encode(f, imgOut)
+		f, _ := os.Create(fmt.Sprintf("../output%d.jpg", i))
+		opt.Quality = 100
+		jpeg.Encode(f, imgOut, &opt)
 		fmt.Println("Successfully rendered output", i, ":\n    Center: ", center, "\n    Scale: ", scale)
-		scale = scale / 2.0
+		scale = scale * 0.98
 	}
 }

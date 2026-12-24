@@ -2,103 +2,87 @@ package renderer
 
 import(
 	"image"
-	"math/cmplx"
+	"image/color"
+	"math"
+	"runtime"
+	"sync"
 	"utils/palette"
 )
 
-const numWorkers int = 22
-const coloringMode string = "escape"
+const coloringMode string = "histogram"
 const resX int = 1920 * 4
 const resY int = 1080 * 4
-const maxIter int = 15000
+const maxIter int = 50000
 var scale float64
 var center complex128
 var aspectRatio float64
 
-type PixelJob struct{
-	x int
-	y int
-}
-
-type PixelResult struct{
-	x int
-	y int
-	iter int
-}
-
 //Main function to be called to generate the image.
-func RenderImage(s float64, c complex128) *image.RGBA{
-	imgOut := image.NewRGBA(image.Rectangle{image.Point{0, 0}, image.Point{int(resX), int(resY)}})
+func RenderImage(s float64, c complex128) * image.RGBA{
+	imgOut := image.NewRGBA(image.Rect(0, 0, resX, resY))
 	aspectRatio = float64(resX) / float64(resY)
 	scale = s
 	center = c
 
-	// Create worker threads
-	const numJobs int = resX * resY
-	iterCounts := [resX * resY]int{}
-	jobsChan := make(chan PixelJob, numJobs)
-	resultsChan := make(chan PixelResult, numJobs)
-	for i := 0; i < numWorkers; i ++{
-		go worker(jobsChan, resultsChan)
+	// Render by rows for each worker
+	iterCounts := make([]float64, resX * resY)
+	rows := make(chan int, resY)
+	for y := 0; y < resY; y++ {
+		rows <- y
 	}
+	close(rows)
 
-	// Assign workers jobs
-	for x := 0; x < resX; x ++{
-		for y := 0; y < resY; y ++{
-			jobsChan <- PixelJob{x, y}
-		}
+	// Assign workers rows and get iteration counts for pixels
+	var wg sync.WaitGroup
+	for w := 0; w < runtime.NumCPU(); w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for y := range rows {
+				for x := 0; x < resX; x++ {
+					iterCounts[flatten(x, y)] = iteratePixel(x, y)
+				}
+			}
+		}()
 	}
-	close(jobsChan)
-	// Start Rendering
-
-	// First pass to store iteration counts from workers
+	wg.Wait()
+	
+	// Generate histogram for iterations
 	total := 0
-	hist := [maxIter]int{}
-	for i := 0; i < numJobs; i ++{
-		result := <- resultsChan
-		index := flatten(result.x, result.y)
-		iterCounts[index] = result.iter
-		if result.iter < maxIter{
-			hist[result.iter] ++
+	hist := make([]int, maxIter)
+	for i := range iterCounts {
+		result := iterCounts[i]
+		if result < float64(maxIter) && result >= 0{
+			hist[int(result)] ++
 			total ++
 		}
 	}
-
-	// Second pass to get totals for histogram
-	runTotals := [maxIter]int{}
-	runTotals[0] = hist[0]
-	for i := 1; i < maxIter; i ++{
-		runTotals[i] = hist[i] + runTotals[i - 1]
+	// Get running totals
+	for i := 1; i < maxIter; i ++ {
+		hist[i] += hist[i - 1]
 	}
 
-	// Third pass to generate/color image
-	for x := 0; x < resX; x ++{
-		for y := 0; y < resY; y ++{
-			i := flatten(x, y)
-			val := 0.0
-			if iterCounts[i] == maxIter{
-				val = 1.0
-			} else{
-				val = float64(runTotals[iterCounts[i]]) / float64(total)
-			}
-			if coloringMode == "escape"{
-				c := palette.GetEscapeColor(float64(iterCounts[i]) / float64(maxIter))
-				imgOut.Set(x, y, c)
-			} else{ // histogram
-				c := palette.GetPaletteColor(val)
-				imgOut.Set(x, y, c)
-			}
-		}
+	// Get color by rows for each worker
+	colorRows := make(chan int, resY)
+	for y := 0; y < resY; y ++ {
+		colorRows <- y
 	}
+	close(colorRows)
+
+	// Generate/Color image
+	for w := 0; w < runtime.NumCPU(); w ++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for y := range colorRows {
+				for x := 0; x < resX; x ++ {
+					imgOut.Set(x, y, getPixelColor(iterCounts[flatten(x, y)], hist, total))
+				}
+			}
+		}()
+	}
+	wg.Wait()
 	return imgOut
-}
-
-// Worker function for creating a worker pool to render indvidual pixels
-func worker(jobs <-chan PixelJob, results chan <- PixelResult){
-	for job := range jobs{
-		value := iteratePixel(job.x, job.y)
-		results <- PixelResult{job.x, job.y, value}
-	}
 }
 
 // Flattens a 2D array
@@ -109,17 +93,53 @@ func flatten(x, y int) int{
 // Maps a pixel to a point on the complex plane given a center and view
 func mapPixel(x, y int) complex128{
 	r := (real(center) - scale * aspectRatio / 2.0) + float64(x) / float64(resX) * scale * aspectRatio
-	i := (imag(center) - scale / 2.0) + float64(y) / float64(resY) * scale
+	i := (imag(center) + scale / 2.0) - float64(y) / float64(resY) * scale
 	return complex(r, i)
 }
 
 //Iterates over fractal formula and returns the escape value given a pixel point (x, y)
-func iteratePixel(x, y int) int{
-	z := 0 + 0i
+func iteratePixel(x, y int) float64{
+	// Convert pixel to complex point
 	c := mapPixel(x, y)
-	i := 0
-	for ; cmplx.Abs(z) < 1024.0 && i < maxIter; i ++{
+	
+	// For power 2 mandelbrot only
+	x0, y0 := real(c), imag(c)
+	q := (x0-0.25)*(x0-0.25) + y0*y0
+	if q*(q+x0-0.25) <= 0.25*y0*y0 || (x0+1)*(x0+1)+y0*y0 <= 0.0625 {
+		return float64(-1)
+	}
+
+	// Iterate
+	z := 0 + 0i
+	bailout := 1024.0
+	for i := 0; i < maxIter; i++ {
+		mag2 := real(z) * real(z) + imag(z) * imag(z)
+		if mag2 >= bailout * bailout {
+			logZ := 0.5 * math.Log(mag2)
+			// Smooth iteration count
+			mu := float64(i) + 1 - math.Log2(logZ / math.Log(bailout))
+			return math.Max(mu, 0)
+		}
 		z = z * z + c
 	}
-	return i
+	return float64(-1)
+}
+
+func getPixelColor(mu float64, hist []int, total int) color.RGBA {
+	if coloringMode == "escape" {
+		return palette.GetEscapeColor(mu / float64(maxIter))
+	}
+
+	if int(mu) == -1 {
+		return palette.GetPaletteColor(-1)
+	}
+
+	n := int(mu)
+	frac := mu - float64(n)
+	below := 0
+	if n > 0 {
+		below = hist[n-1]
+	}
+
+	return palette.GetPaletteColor((float64(below) + frac*float64(hist[n] - below)) / float64(total))
 }
